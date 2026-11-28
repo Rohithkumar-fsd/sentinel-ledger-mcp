@@ -1,0 +1,59 @@
+services:
+  postgres:
+    image: postgres:16
+    container_name: agent-platform-postgres
+    environment:
+      POSTGRES_DB: agent_banking
+      POSTGRES_USER: agent_user
+      POSTGRES_PASSWORD: local_dev_password
+    ports:
+      - "5433:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U agent_user -d agent_banking"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - agent-net
+
+  otel-collector:
+    image: otel/opentelemetry-collector-contrib:latest
+    container_name: agent-otel-collector
+    command: ["--config=/etc/otel-collector-config.yaml"]
+    volumes:
+      - ./otel-collector-config.yaml:/etc/otel-collector-config.yaml
+    ports:
+      - "4317:4317"
+      - "4318:4318"
+    depends_on:
+      - zipkin
+      - jaeger
+    networks:
+      - agent-net
+
+  zipkin:
+    image: openzipkin/zipkin:latest
+    container_name: agent-zipkin
+    ports:
+      - "9411:9411"
+    networks:
+      - agent-net
+
+  jaeger:
+    image: jaegertracing/all-in-one:latest
+    container_name: agent-jaeger
+    environment:
+      COLLECTOR_OTLP_ENABLED: "true"
+    ports:
+      - "16686:16686"
+    networks:
+      - agent-net
+
+volumes:
+  postgres_data:
+
+networks:
+  agent-net:
+    driver: bridge

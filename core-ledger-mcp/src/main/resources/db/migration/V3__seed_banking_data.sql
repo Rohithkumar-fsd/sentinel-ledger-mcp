@@ -1,0 +1,12 @@
+-- V2__seed_banking_data.sql
+INSERT INTO users (id, email, full_name, role, created_at)
+VALUES
+    ('11111111-1111-1111-1111-111111111111', 'arjun.mehta@agentbank.in', 'Arjun Mehta', 'CUSTOMER', CURRENT_TIMESTAMP),
+    ('22222222-2222-2222-2222-222222222222', 'priya.nair@agentbank.in', 'Priya Nair', 'CUSTOMER', CURRENT_TIMESTAMP)
+ON CONFLICT (id) DO NOTHING;
+
+INSERT INTO accounts (id, user_id, account_number, balance, currency, status, created_at)
+VALUES
+    ('aaaa1111-1111-1111-1111-111111111111', '11111111-1111-1111-1111-111111111111', 'ACC1001001', 150000.00, 'INR', 'ACTIVE', CURRENT_TIMESTAMP),
+    ('bbbb2222-2222-2222-2222-222222222222', '22222222-2222-2222-2222-222222222222', 'ACC1001002', 45000.00, 'INR', 'ACTIVE', CURRENT_TIMESTAMP)
+ON CONFLICT (id) DO NOTHING;
