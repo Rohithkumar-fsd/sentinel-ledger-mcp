@@ -24,6 +24,7 @@ public class TransferGuardrailService {
     private final TransferService transferService;
     private final AccountRepository accountRepository;
     private final TransactionRepository transactionRepository;
+    private final OutboxRecorderService outboxRecorderService;
 
     @Transactional
     public TransferResponse initiateTransfer(TransferRequest request,String idempotencyKey) {
@@ -73,6 +74,7 @@ public class TransferGuardrailService {
             pendingTx.setCreatedAt(LocalDateTime.now());
 
             BankingTransaction saved = transactionRepository.save(pendingTx);
+            outboxRecorderService.recordTransferEvent("TransferPendingApproval",saved);
 
             return new TransferResponse(
                     saved.getId(),
@@ -93,6 +95,7 @@ public class TransferGuardrailService {
         );
         completed.setIdempotencyKey(idempotencyKey);
         transactionRepository.save(completed);
+        outboxRecorderService.recordTransferEvent("TransferCompleted", completed);
 
         return new TransferResponse(
                 completed.getId(),
@@ -107,34 +110,84 @@ public class TransferGuardrailService {
 
     @Transactional
     public TransferResponse approvePendingTransfer(UUID transactionId) {
-        BankingTransaction pendingTx = transactionRepository.findById(transactionId)
+        // 1. Lock the pending transaction row first so two approvals cannot race
+        BankingTransaction pendingTx = transactionRepository.findByIdForUpdate(transactionId)
                 .orElseThrow(() -> new IllegalArgumentException("Transaction not found: " + transactionId));
 
         if (!"PENDING_APPROVAL".equals(pendingTx.getStatus())) {
             throw new IllegalStateException("Transaction is not awaiting approval (current status: " + pendingTx.getStatus() + ")");
         }
 
-        // Execute the actual locked debit/credit now that human approval is granted
-        BankingTransaction executed = transferService.executeTransfer(
-                pendingTx.getFromAccount().getAccountNumber(),
-                pendingTx.getToAccount().getAccountNumber(),
-                pendingTx.getAmount(),
-                pendingTx.getDescription()
-        );
+        // 2. Acquire canonical account locks before moving funds
+        String fromAcc = pendingTx.getFromAccount().getAccountNumber();
+        String toAcc = pendingTx.getToAccount().getAccountNumber();
+        String firstLock = fromAcc.compareTo(toAcc) < 0 ? fromAcc : toAcc;
+        String secondLock = fromAcc.compareTo(toAcc) < 0 ? toAcc : fromAcc;
 
-        String approverUsername = SecurityContextHolder.getContext().getAuthentication().getName();
-        pendingTx.setStatus("APPROVED");
+        accountRepository.findByAccountNumberForUpdate(firstLock)
+                .orElseThrow(() -> new IllegalArgumentException("Account not found: " + firstLock));
+        accountRepository.findByAccountNumberForUpdate(secondLock)
+                .orElseThrow(() -> new IllegalArgumentException("Account not found: " + secondLock));
+
+        Account source = accountRepository.findByAccountNumber(fromAcc)
+                .orElseThrow(() -> new IllegalArgumentException("Source account not found"));
+        Account destination = accountRepository.findByAccountNumber(toAcc)
+                .orElseThrow(() -> new IllegalArgumentException("Destination account not found"));
+
+        if (source.getBalance().compareTo(pendingTx.getAmount()) < 0) {
+            throw new IllegalStateException("Insufficient funds to settle approved transfer.");
+        }
+
+        // 3. Settle balances and update the SAME pendingTx row (avoids duplicate ledger entries)
+        source.setBalance(source.getBalance().subtract(pendingTx.getAmount()));
+        destination.setBalance(destination.getBalance().add(pendingTx.getAmount()));
+        accountRepository.save(source);
+        accountRepository.save(destination);
+
+        var auth = SecurityContextHolder.getContext().getAuthentication();
+        String approverUsername = (auth != null && auth.isAuthenticated()) ? auth.getName() : "HITL_USER";
+
+        pendingTx.setStatus("COMPLETED");
         pendingTx.setApprovedBy(approverUsername);
-        transactionRepository.save(pendingTx);
+        BankingTransaction settled = transactionRepository.save(pendingTx);
+        outboxRecorderService.recordTransferEvent("TransferCompleted", settled);
 
         return new TransferResponse(
-                executed.getId(),
-                executed.getFromAccount().getAccountNumber(),
-                executed.getToAccount().getAccountNumber(),
-                executed.getAmount(),
-                executed.getStatus(),
+                settled.getId(),
+                fromAcc,
+                toAcc,
+                settled.getAmount(),
+                settled.getStatus(),
                 "Approved transfer executed successfully.",
-                executed.getCreatedAt()
+                settled.getCreatedAt()
+        );
+    }
+
+    @Transactional
+    public TransferResponse rejectPendingTransfer(UUID transactionId, String reason) {
+        BankingTransaction pendingTx = transactionRepository.findByIdForUpdate(transactionId)
+                .orElseThrow(() -> new IllegalArgumentException("Transaction not found: " + transactionId));
+
+        if (!"PENDING_APPROVAL".equals(pendingTx.getStatus())) {
+            throw new IllegalStateException("Transaction is not awaiting approval (current status: " + pendingTx.getStatus() + ")");
+        }
+
+        var auth = SecurityContextHolder.getContext().getAuthentication();
+        String approverUsername = (auth != null && auth.isAuthenticated()) ? auth.getName() : "HITL_USER";
+
+        pendingTx.setStatus("REJECTED");
+        pendingTx.setApprovedBy(approverUsername);
+        BankingTransaction rejected = transactionRepository.save(pendingTx);
+        outboxRecorderService.recordTransferEvent("TransferRejected", rejected);
+
+        return new TransferResponse(
+                rejected.getId(),
+                rejected.getFromAccount().getAccountNumber(),
+                rejected.getToAccount().getAccountNumber(),
+                rejected.getAmount(),
+                rejected.getStatus(),
+                reason != null && !reason.isBlank() ? "Transfer rejected: " + reason : "Transfer rejected by user.",
+                rejected.getCreatedAt()
         );
     }
 }

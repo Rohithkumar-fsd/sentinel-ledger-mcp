@@ -41,8 +41,15 @@ public class BankingController {
         return ResponseEntity.ok(guardrailService.initiateTransfer(request, idempotencyKey));
     }
 
-    @PostMapping("/transfers/{transactionId}/approve")
+    @PostMapping("/{transactionId}/approve")
     public ResponseEntity<TransferResponse> approveTransfer(@PathVariable UUID transactionId) {
         return ResponseEntity.ok(guardrailService.approvePendingTransfer(transactionId));
+    }
+
+    @PostMapping("/{transactionId}/reject")
+    public ResponseEntity<TransferResponse> rejectTransfer(
+            @PathVariable UUID transactionId,
+            @RequestParam(required = false) String reason) {
+        return ResponseEntity.ok(guardrailService.rejectPendingTransfer(transactionId, reason));
     }
 }
