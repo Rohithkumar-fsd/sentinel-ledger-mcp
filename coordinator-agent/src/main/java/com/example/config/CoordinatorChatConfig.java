@@ -36,7 +36,7 @@ public class CoordinatorChatConfig {
             ChatMemory chatMemory) {
         return builder
                 .defaultSystem(SYSTEM_POLICY)
-                .defaultTools(remoteBankingTools)
+                .defaultToolCallbacks(remoteBankingTools)
                 .defaultAdvisors(MessageChatMemoryAdvisor.builder(chatMemory).build())
                 .build();
     }

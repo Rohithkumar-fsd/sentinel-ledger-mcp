@@ -23,7 +23,9 @@ public class BankingMcpTools {
 
     @Tool(description = "Check the current balance, currency, and status of a bank account by account number.")
     public Map<String, Object> checkAccountBalance(
-            @ToolParam(description = "Bank account number, e.g., ACC1001001") String accountNumber) {
+            @ToolParam(description = "Bank account number, e.g., ACC1001001") String accountNumber) throws InterruptedException {
+
+        Thread.sleep(3000);
         Account account = accountRepository.findByAccountNumber(accountNumber)
                 .orElseThrow(() -> new IllegalArgumentException("Account not found: " + accountNumber));
 
