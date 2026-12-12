@@ -1,182 +1,107 @@
-# SentinelMesh — Distributed Agentic Banking & Ledger Platform
+# Sentinel Ledger MCP
 
-A multi-agent financial transaction platform built with **Spring Boot 4.2**, **Spring AI**, and the **Model Context Protocol (MCP)**. It orchestrates natural-language banking workflows across isolated microservices with deterministic financial guardrails, concurrency-safe PostgreSQL locking, and end-to-end OpenTelemetry observability.
+[![Java](https://img.shields.io/badge/Java-21-orange.svg)](https://openjdk.org/projects/jdk/21/)
+[![Spring Boot](https://img.shields.io/badge/Spring%20Boot-3.x-brightgreen.svg)](https://spring.io/projects/spring-boot)
+[![Spring AI](https://img.shields.io/badge/Spring%20AI-MCP-blue.svg)](https://docs.spring.io/spring-ai/reference/)
+[![Resilience4j](https://img.shields.io/badge/Resilience4j-CB%20%26%20Bulkhead-red.svg)](https://resilience4j.readme.io/)
+[![Kafka](https://img.shields.io/badge/Apache%20Kafka-Outbox-black.svg)](https://kafka.apache.org/)
+[![PostgreSQL](https://img.shields.io/badge/PostgreSQL-16-336791.svg)](https://www.postgresql.org/)
 
-![Java](https://img.shields.io/badge/Java-21+-orange)
-![Spring Boot](https://img.shields.io/badge/Spring%20Boot-4.2-6DB33F)
-![PostgreSQL](https://img.shields.io/badge/PostgreSQL-16-336791)
-![OpenTelemetry](https://img.shields.io/badge/OpenTelemetry-enabled-blueviolet)
-
----
-
-## Table of Contents
-
-- [Architecture](#architecture)
-- [Core Services](#core-services)
-- [Key Engineering Highlights](#key-engineering-highlights)
-- [Tech Stack](#tech-stack)
-- [Quick Start](#quick-start)
-- [Observability](#observability)
-- [Testing](#testing)
-- [Roadmap](#roadmap)
-
----
+A fault-tolerant, event-driven banking ledger platform driven by an AI agent. Built with **Java 21**, **Spring Boot**, **Spring AI**, and the **Model Context Protocol (MCP)**, it supports natural-language account queries, fraud-scored idempotent transfers, and human-in-the-loop approvals.
 
 ## Architecture
 
 ```mermaid
 flowchart TD
-    User([User / Client]) -->|POST /api/v1/agent/chat| C
+    Client([Client]) -->|POST /api/v1/agent/chat| C
 
-    C["Coordinator Agent<br/>Spring AI + Groq LLM<br/>:8083"]
-    L["Sentinel Ledger MCP<br/>Accounts, Transfers<br/>:8080"]
-    F["Fraud Risk MCP<br/>Velocity & Anomaly Rules<br/>:8082"]
-    P[("PostgreSQL 16<br/>Flyway + FOR UPDATE locks<br/>:5433")]
-    O["OpenTelemetry Collector<br/>OTLP HTTP :4318"]
-    Z["Zipkin<br/>:9411"]
-    J["Jaeger<br/>:16686"]
+    C["coordinator-agent :8082<br/>Spring AI + Groq, chat memory,<br/>guardrails, HITL routing"]
+    L["core-ledger-mcp :8081<br/>Balances, transfers,<br/>idempotency, outbox"]
+    F["fraud-risk-mcp :8083<br/>Risk scoring, policy verdicts"]
+    P[("PostgreSQL")]
+    K[["Apache Kafka<br/>Outbox relay, inbox, DLQ"]]
+    Z["Zipkin<br/>W3C traces"]
 
-    C -->|"MCP over HTTP + W3C traceparent"| L
-    C -->|"MCP over HTTP + W3C traceparent"| F
-    L --> P
-
-    C -.->|OTLP| O
-    L -.->|OTLP| O
-    F -.->|OTLP| O
-    O --> Z
-    O --> J
+    C -->|"MCP + Circuit Breaker + Bulkhead"| L
+    C -->|"MCP + Circuit Breaker + Bulkhead"| F
+    C -->|chat memory| P
+    L -->|"atomic write: balance + outbox"| P
+    P -->|outbox relay| K
+    C -.-> Z
+    L -.-> Z
+    F -.-> Z
 ```
-
----
-
-## Core Services
 
 | Service | Port | Responsibility |
 | :--- | :--- | :--- |
-| **`coordinator-agent`** | `8083` | Routes user intent via Spring AI + Groq LLMs, invokes MCP tools, and injects W3C `traceparent` headers on outbound calls. |
-| **`sentinel-ledger-mcp`** | `8080` | Exposes MCP tools for balances, account statements, and fund transfers, backed by Flyway migrations and pessimistic row locks. |
-| **`fraud-risk-mcp`** | `8082` | Evaluates transfer velocity, amount thresholds, and behavioral risk flags before ledger settlement. |
-| **`otel-collector`** | `4318` | Receives OTLP traces from all Java services, batches spans, and fans out to Zipkin and Jaeger. |
-| **`postgres`** | `5433` | Primary relational store for accounts, immutable ledger entries, and idempotency keys. |
+| `coordinator-agent` | 8082 | LLM orchestration, persistent conversation memory, input guardrails, HITL escalation, Resilience4j, trace initiation. |
+| `core-ledger-mcp` | 8081 | Authoritative ledger: balance queries, idempotent transfers, pending approvals, transactional outbox publishing. |
+| `fraud-risk-mcp` | 8083 | Scores transfers and returns a verdict: `ALLOW`, `REQUIRE_APPROVAL`, or `BLOCK`. |
 
----
+## Key Features
 
-## Key Engineering Highlights
+**Fault tolerance (Resilience4j)**
+- Per-service circuit breakers (`coreLedgerMcp`, `fraudRiskMcp`): window of 6 calls, minimum 3, 50% failure threshold, 15s open state, 2 half-open probes.
+- Per-service semaphore bulkheads (10 concurrent calls, no wait) so a slow MCP server cannot exhaust coordinator threads.
+- `ResilientMcpToolCallbackProvider` converts MCP transport errors, which Spring AI returns as plain text, into exceptions so failures are counted correctly.
+- Graceful degradation: if the fraud service is down, transfers fail safe to `REQUIRE_APPROVAL`; if the ledger is down, queries return `SERVICE_UNAVAILABLE`.
 
-- **Concurrency & deadlock prevention:** Transfers acquire PostgreSQL pessimistic row locks (`SELECT ... FOR UPDATE`) in a deterministic, canonical account-ID order, eliminating lost updates and circular deadlocks under high concurrency.
-- **Lock-safe idempotency:** Idempotency keys are verified *inside* the pessimistic lock boundary, so concurrent duplicate retries return the original settled transaction without double-debiting.
-- **Deterministic transfer guardrails:** Enforces daily transfer limits, positive-amount validation, self-transfer blocks, and fraud risk clearance before any ledger mutation is committed.
-- **Distributed tracing & log correlation:** Uses `spring-boot-starter-opentelemetry` and Micrometer Tracing with 100% sampling, propagating `traceparent` across MCP boundaries and stamping `[service,traceId,spanId]` into console logs.
+**Event-driven consistency**
+- Transactional outbox: balance updates and domain events commit in one PostgreSQL transaction, then relay to Kafka.
+- Idempotent consumer inbox with a dead-letter queue for unrecoverable events.
+- Every transfer requires a unique `idempotencyKey`, preventing duplicate debits on client or LLM retries.
 
----
+**Human-in-the-loop**
+- High-risk transfers, or transfers made while the risk service is degraded, halt with `REQUIRE_APPROVAL` and need explicit human authorization before settlement.
+
+**Observability**
+- W3C `traceparent` propagation with Micrometer Tracing and Zipkin (100% sampling) from the chat endpoint through MCP calls and Kafka consumers.
+- Actuator endpoints: `/actuator/circuitbreakers`, `/actuator/circuitbreakerevents`, `/actuator/bulkheads`, `/actuator/bulkheadevents`.
 
 ## Tech Stack
 
-| Layer | Technology |
-| :--- | :--- |
-| Language / Framework | Java 21, Spring Boot 4.2 |
-| AI / Agent | Spring AI, Model Context Protocol (MCP), Groq LLM |
-| Database | PostgreSQL 16, Flyway |
-| Observability | OpenTelemetry, Micrometer Tracing, Zipkin, Jaeger |
-| Infrastructure | Docker, Docker Compose |
+Java 21 · Spring Boot · Spring AI (MCP client/server) · Spring Data JPA/JDBC · Resilience4j · Apache Kafka · PostgreSQL · Micrometer Tracing / OpenTelemetry · Zipkin · Groq API (OpenAI-compatible client)
 
----
+## Getting Started
 
-## Quick Start
-
-### 1. Prerequisites
-
-- Java 21+ and Maven
-- Docker Desktop
-- A Groq API key (used by `coordinator-agent`)
-
-### 2. Clone the repository
+**Prerequisites:** Java 21+, Maven 3.9+, Docker Compose, and a [Groq API key](https://console.groq.com).
 
 ```bash
-git clone https://github.com/<your-username>/<your-repo>.git
-cd <your-repo>
+# 1. Start PostgreSQL, Kafka, and Zipkin
+docker-compose up -d
+
+# 2. Set credentials (do not hardcode them in application.properties)
+export GROQ_API_KEY="your_groq_api_key"
+export DB_USERNAME="postgres"
+export DB_PASSWORD="your_db_password"
+
+# 3. Start the MCP servers, then the coordinator (one terminal each)
+cd core-ledger-mcp   && ./mvnw spring-boot:run   # :8081
+cd fraud-risk-mcp    && ./mvnw spring-boot:run   # :8083
+cd coordinator-agent && ./mvnw spring-boot:run   # :8082
 ```
 
-### 3. Configure environment
-
-Create a `.env` file in the repository root, next to `docker-compose.yml`:
-
-```env
-DB_PASSWORD=local_dev_password
-GROQ_API_KEY=your_groq_api_key_here
-```
-
-> Never commit `.env`. Make sure it is listed in `.gitignore`.
-
-### 4. Start infrastructure
-
-Starts PostgreSQL, the OpenTelemetry Collector, Zipkin, and Jaeger:
+## Usage
 
 ```bash
-docker compose up -d
-```
-
-### 5. Run the services
-
-Start each service in its own terminal from its project directory (or run them from your IDE):
-
-```bash
-# Terminal 1 — Sentinel Ledger MCP (8080)
-cd sentinel-ledger-mcp
-./mvnw spring-boot:run
-
-# Terminal 2 — Fraud Risk MCP (8082)
-cd fraud-risk-mcp
-./mvnw spring-boot:run
-
-# Terminal 3 — Coordinator Agent (8083)
-cd coordinator-agent
-./mvnw spring-boot:run
-```
-
-### 6. Try it out
-
-```bash
-curl -X POST http://localhost:8083/api/v1/agent/chat \
+# Check a balance
+curl -X POST http://localhost:8082/api/v1/agent/chat \
   -H "Content-Type: application/json" \
-  -d '{"message": "What is the balance of account 1001?"}'
+  -d '{"conversationId": "session-101", "message": "Check the balance of account ACC1001001"}'
+
+# Fraud-checked, idempotent transfer
+curl -X POST http://localhost:8082/api/v1/agent/chat \
+  -H "Content-Type: application/json" \
+  -d '{"conversationId": "session-102", "message": "Transfer 500 INR from ACC1001001 to ACC1001002 with idempotency key idem-2026-001 for a utility payment"}'
+
+# Inspect resilience state
+curl http://localhost:8082/actuator/circuitbreakers
+curl http://localhost:8082/actuator/bulkheads
 ```
 
----
+Traces are available in Zipkin at http://localhost:9411.
 
-## Observability
+## Resilience Verification
 
-| Tool | URL |
-| :--- | :--- |
-| Coordinator Chat API | `POST http://localhost:8083/api/v1/agent/chat` |
-| Zipkin | http://localhost:9411 |
-| Jaeger | http://localhost:16686 |
-
-A single user request produces one trace spanning `coordinator-agent` → `fraud-risk-mcp` → `sentinel-ledger-mcp`, with the same `traceId` appearing in every service's console logs.
-
----
-
-## Testing
-
-Run the concurrency and idempotency integration test to verify there are no race conditions under parallel transfer bursts:
-
-```bash
-./mvnw test -Dtest=TransferConcurrencyTest
-```
-
----
-
-## Roadmap
-
-- [ ] **Human-in-the-loop approval** for high-value transfers (`PENDING_APPROVAL` state with a short-lived approval token)
-- [ ] **Transactional outbox + Kafka** for `TransferSettled` / `FraudFlagged` events
-- [ ] **MCP tool-level RBAC** using a signed JWT user context, with account ownership enforced at the query level to resist prompt injection
-- [ ] **Resilience4j** circuit breakers and fail-closed fallbacks for fraud-service calls
-- [ ] **Prometheus + Grafana** dashboard for JVM, latency (p95/p99), and transfer throughput
-- [ ] **Multi-stage Dockerfiles** (`eclipse-temurin:21-jre-alpine`) and a single-command Compose profile
-
----
-
-## License
-
-Distributed under the MIT License. See `LICENSE` for details.
+- **Circuit breaker lifecycle (CLOSED → OPEN → HALF_OPEN → CLOSED):** stop `fraud-risk-mcp`, send 3 transfers to trip the breaker, confirm `REQUIRE_APPROVAL` fallbacks, wait 15s, restart the service, and send 2 successful probe transfers to close it again.
+- **Bulkhead isolation:** under parallel bursts above the concurrency cap, permitted calls complete normally and excess calls fail fast with `BulkheadFullException` without tripping the circuit breaker.
